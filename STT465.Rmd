@@ -1,0 +1,450 @@
+---
+title: "STT 465 Project"
+output: html_document
+date: "2026-12-07"
+---
+
+# Libraries
+```{r}
+library(nflreadr)
+library(dplyr)
+library(ggplot2)
+library(gt)
+library(brms)
+```
+
+
+# Load dataset
+```{r}
+results <- list()
+
+for (yr in 1999:2025) {
+  df <- load_pbp(yr)
+  df <- df |> 
+    filter(play_type == "field_goal") |> 
+    select(season_type, week, posteam, defteam, yardline_100, game_date, half_seconds_remaining, game_seconds_remaining, qtr, time, desc, field_goal_result, kick_distance, kicker_player_name, kicker_player_id, season, weather, roof, surface, temp, wind, stadium_id)
+  results[[as.character(yr)]] <- df
+}
+
+kick_df <- bind_rows(results)
+```
+
+```{r}
+saveRDS(kick_df, "kick_df.rds")
+readRDS("kick_df.rds")
+```
+
+# Data Exploration
+```{r}
+# Field goal outcome summary
+
+kick_df |> 
+  group_by(field_goal_result) |> 
+  summarise(sum = n())
+```
+
+
+```{r}
+# Average field goal distance by year
+
+kick_df |> 
+  filter(field_goal_result == "made") |> 
+  group_by(season) |> 
+  summarise(mean_distance = mean(kick_distance)) |> 
+  ggplot(aes(x = season, y = mean_distance)) + 
+  geom_line() +
+  labs(title = "Average Successful Field Goal Distance by Year",
+       x = "Season",
+       y = "Average Distance (yds)") +
+  theme_minimal()
+
+ggsave("avg_dist.png", width = 6, height = 4, dpi = 300)
+```
+
+```{r}
+# 64+ yard field goals since 2013
+
+kick_df |>
+  filter(season >= 2013 & kick_distance >= 64 & field_goal_result == "made") |> 
+  select("game_date", "kick_distance", "kicker_player_name") |> 
+  gt() |>
+  cols_label(game_date = "Date", kick_distance = "Distance (yds)", kicker_player_name = "Player") |>
+  tab_header(title = "64 Yard Field Goals Converted Since 2013") |>
+  gtsave("longest_fgs.png")
+```
+
+
+```{r}
+# Field goal maka rate by year
+
+kick_df |> 
+  group_by(season) |> 
+  summarise(make_rate = sum(field_goal_result == "made")/n()) |> 
+  ggplot(aes(season, make_rate)) + geom_line()
+```
+
+# Data cleaning
+
+```{r}
+# Remove blocked kicks, add Boolean "success" variable, add Boolean "new era" variable
+
+kick_df2 <- kick_df |> 
+  filter(field_goal_result == "made" | field_goal_result == "missed") |> 
+  mutate(made = as.integer(field_goal_result == "made")) |> 
+  mutate(new_era = as.integer(season >= 2020))
+```
+
+```{r}
+# Split data by eras (1999-2019, 2020-2025)
+
+old_era <- filter(kick_df2, season < 2020)
+new_era <- filter(kick_df2, season >= 2020)
+```
+
+```{r}
+# Filter era data by long field goals (50+)
+
+old_era_long <- filter(old_era, kick_distance >= 50 & kick_distance <= 55)
+new_era_long <- filter(new_era, kick_distance >= 50 & kick_distance <= 55)
+```
+
+
+# Model A
+```{r}
+# Binomial era values
+x_old <- sum(old_era_long$made)
+n_old <- nrow(old_era_long)
+
+x_new <- sum(new_era_long$made)
+n_new <- nrow(new_era_long)
+
+# Model priors
+a <- 105
+b <- 45
+omega <- seq(0, 1, by = 0.001)
+prior <- dbeta(omega, shape1 = a, shape2 = b)
+```
+
+```{r}
+# Old era posterior / visualization
+post_old <- dbeta(omega, shape1 = a + x_old, shape2 = b + n_old - x_old)
+plot(omega, post_old, type = "l", lwd = 1.5)
+lines(omega, prior, lty = 2)
+legend("topleft", c("posterior", "prior"), lty = c(1, 2), bty = "n")
+```
+
+```{r}
+# New era posterior / visualization
+post_new <- dbeta(omega, shape1 = a + x_new, shape2 = b + n_new - x_new)
+plot(omega, post_new, type = "l", lwd = 1.5)
+lines(omega, prior, lty = 2)
+legend("topleft", c("posterior", "prior"), lty = c(1, 2), bty = "n")
+```
+
+```{r}
+prior <- dbeta(omega, shape1 = a, shape2 = b)
+post_old <- dbeta(omega, shape1 = a + x_old, shape2 = b + n_old - x_old)
+post_new <- dbeta(omega, shape1 = a + x_new, shape2 = b + n_new - x_new)
+plot(omega, post_old, type = "l", lwd = 1.5, col = "blue",
+     xlab = "Make probability", ylab = "Density")
+lines(omega, post_new, type = "l", lwd = 1.5, col = "red")
+lines(omega, prior, lty = 2)
+legend("topleft", c("Posterior (old)", "Posterior (new)", "Prior"),
+       lty = c(1, 1, 2), col = c("blue", "red", "black"), bty = "n")
+```
+
+```{r}
+# Posterior for eras
+a_old <- a + x_old
+b_old <- b + n_old - x_old
+a_new <- a + x_new
+b_new <- b + n_new - x_new
+
+mean_old <- a_old / (a_old + b_old)
+mean_new <- a_new / (a_new + b_new)
+ci_old_low <- qbeta(0.025, a_old, b_old)
+ci_old_high <- qbeta(0.975, a_old, b_old)
+ci_new_low <- qbeta(0.025, a_new, b_new)
+ci_new_high <- qbeta(0.975, a_new, b_new)
+
+
+set.seed(465)
+draws_old <- rbeta(100000, a_old, b_old)
+draws_new <- rbeta(100000, a_new, b_new)
+diff <- draws_new - draws_old
+
+mean(diff)
+quantile(diff, c(0.025, 0.975))
+mean(draws_new > draws_old)
+
+df <- data.frame(
+  Era = c("Old", "New", "Difference", "P(new > old)"),
+  Mean  = c(mean_old, mean_new, mean(diff), mean(draws_new > draws_old)),
+  LowerCI = c(ci_old_low, ci_new_low, quantile(diff, 0.025), NA),
+  UpperCI = c(ci_old_high, ci_new_high, quantile(diff, 0.975), NA)
+)
+
+df |>
+  gt() |>
+  tab_header(title = "Mean Make Percentage and Credible Interval at 50 Yard") |>
+  gtsave("50diff.png")
+```
+
+
+```{r}
+# Posterior for eras
+a_test = 1
+b_test = 1
+
+test_a_old <- a_test + x_old
+test_b_old <- b_test + n_old - x_old
+test_a_new <- a_test + x_new
+test_b_new <- b_test + n_new - x_new
+
+test_mean_old <- test_a_old / (test_a_old + test_b_old)
+test_mean_new <- test_a_new / (test_a_new + test_b_new)
+test_ci_old_low <- qbeta(0.025, test_a_old, test_b_old)
+test_ci_old_high <- qbeta(0.975, test_a_old, test_b_old)
+test_ci_new_low <- qbeta(0.025, test_a_new, test_b_new)
+test_ci_new_high <- qbeta(0.975, test_a_new, test_b_new)
+
+
+set.seed(465)
+test_draws_old <- rbeta(100000, test_a_old, test_b_old)
+test_draws_new <- rbeta(100000, test_a_new, test_b_new)
+test_diff <- test_draws_new - test_draws_old
+
+mean(test_diff)
+quantile(test_diff, c(0.025, 0.975))
+mean(test_draws_new > test_draws_old)
+
+test_df <- data.frame(
+  Era = c("Old", "New", "Difference", "P(new > old)"),
+  Mean  = c(test_mean_old, test_mean_new, mean(test_diff), mean(test_draws_new > test_draws_old)),
+  LowerCI = c(test_ci_old_low, test_ci_new_low, quantile(test_diff, 0.025), NA),
+  UpperCI = c(test_ci_old_high, test_ci_new_high, quantile(test_diff, 0.975), NA)
+)
+
+test_df |>
+  gt() |>
+  tab_header(title = "Mean Make Percentage and CI at 50 Yard (weak prior)") |>
+  gtsave("weak prior.png")
+```
+
+
+
+```{r}
+dist_era_df <- kick_df2 |> 
+  group_by(new_era, kick_distance) |> 
+  summarise(total_attempts = n(), total_makes = sum(field_goal_result == "made"))
+
+dist_era_df
+```
+
+```{r}
+dist_era_df$dist_c <- dist_era_df$kick_distance - 40
+write.csv(dist_era_df, "dist_era_df.csv", row.names = FALSE)
+```
+
+```{r}
+library(brms)
+
+fit <- brm(total_makes | trials(total_attempts) ~ kick_distance * new_era,
+           data = dist_era_df,
+           family = binomial(),
+           prior = c(prior(normal(0, 1), class = "b")),
+           chains = 4, iter = 2000, warmup = 1000,
+           seed = 465, refresh = 100
+           )
+```
+
+```{r}
+summary(fit)
+```
+
+```{r}
+test_fit <- brm(total_makes | trials(total_attempts) ~ kick_distance * new_era,
+           data = dist_era_df,
+           family = binomial(),
+           prior = c(prior(normal(0, 2), class = "b")),
+           chains = 4, iter = 2000, warmup = 1000,
+           seed = 465, refresh = 100
+           )
+```
+
+
+```{r}
+summary(test_fit)
+```
+```{r}
+# 1. Grid of distances and eras (total_attempts = 1 so output is a probability)
+newdat <- expand.grid(kick_distance = c(30, 40, 50, 60),
+                      new_era = c(0, 1))
+newdat$total_attempts <- 1
+
+# Rows 1-4 are the old era, rows 5-8 are the new era
+newdat
+
+# 2. Posterior draws of make probability: 4000 rows (draws) x 8 columns (groups)
+epred <- posterior_epred(test_fit, newdata = newdat)
+
+# 3. Summarize each column
+newdat$mean  <- apply(epred, 2, mean)
+newdat$lower <- apply(epred, 2, quantile, probs = 0.025)
+newdat$upper <- apply(epred, 2, quantile, probs = 0.975)
+newdat
+
+# 4. Era gap at each distance (new minus old), draw by draw
+gap <- epred[, 5:8] - epred[, 1:4]
+colnames(gap) <- c("30 yd", "40 yd", "50 yd", "60 yd")
+
+gap_summary <- data.frame(
+  distance = c(30, 40, 50, 60),
+  mean     = apply(gap, 2, mean),
+  lower    = apply(gap, 2, quantile, probs = 0.025),
+  upper    = apply(gap, 2, quantile, probs = 0.975),
+  p_new_higher = apply(gap, 2, function(x) mean(x > 0))
+)
+gap_summary
+```
+
+```{r}
+gap_summary |> 
+  gt() |>
+  cols_label(distance = "Kick Distance", mean = "Average Make Probability Difference", lower = "Lower 95% CI", upper = "Upper 95% CI", p_new_higher = "P(new_era > old_era)") |>
+  tab_header(title = "Difference in Make Probability for Both Eras at Fixed Distances (wide prior)") |>
+  gtsave("new_old_dist_dif.png")
+```
+
+
+
+```{r}
+tab |>
+  mutate(
+    Parameter = recode(Parameter,
+      "Intercept"             = "Intercept",
+      "kick_distance"         = "Distance (per yard)",
+      "new_era"               = "New era (2020-2025)",
+      "kick_distance:new_era" = "Distance × new era"
+    )
+  ) |>
+  select(Parameter, Estimate, Est.Error, `l-95% CI`, `u-95% CI`) |>
+  gt() |>
+  fmt_number(
+    columns = c(Estimate, Est.Error, `l-95% CI`, `u-95% CI`),
+    decimals = 3
+  ) |>
+  cols_label(
+    Parameter = "Parameter",
+    Estimate = "Estimate",
+    Est.Error = "Std. Error",
+    `l-95% CI` = "Lower 95% CI",
+    `u-95% CI` = "Upper 95% CI"
+  ) |>
+  tab_header(
+    title = "Bayesian Logistic Regression: Field Goal Make Probability"
+  ) |>
+  gtsave("model_estimates.png")
+```
+
+
+```{r}
+# 1. Grid of distances and eras (total_attempts = 1 so output is a probability)
+newdat <- expand.grid(kick_distance = c(30, 40, 50, 60),
+                      new_era = c(0, 1))
+newdat$total_attempts <- 1
+
+# Rows 1-4 are the old era, rows 5-8 are the new era
+newdat
+
+# 2. Posterior draws of make probability: 4000 rows (draws) x 8 columns (groups)
+epred <- posterior_epred(fit, newdata = newdat)
+
+# 3. Summarize each column
+newdat$mean  <- apply(epred, 2, mean)
+newdat$lower <- apply(epred, 2, quantile, probs = 0.025)
+newdat$upper <- apply(epred, 2, quantile, probs = 0.975)
+newdat
+
+# 4. Era gap at each distance (new minus old), draw by draw
+gap <- epred[, 5:8] - epred[, 1:4]
+colnames(gap) <- c("30 yd", "40 yd", "50 yd", "60 yd")
+
+gap_summary <- data.frame(
+  distance = c(30, 40, 50, 60),
+  mean     = apply(gap, 2, mean),
+  lower    = apply(gap, 2, quantile, probs = 0.025),
+  upper    = apply(gap, 2, quantile, probs = 0.975),
+  p_new_higher = apply(gap, 2, function(x) mean(x > 0))
+)
+gap_summary
+```
+
+```{r}
+gap_summary |> 
+  gt() |>
+  cols_label(distance = "Kick Distance", mean = "Average Make Probability Difference", lower = "Lower 95% CI", upper = "Upper 95% CI", p_new_higher = "P(new_era > old_era)") |>
+  tab_header(title = "Difference in Make Probability for Both Eras at Fixed Distances") |>
+  gtsave("new_old_dist_dif.png")
+```
+
+
+
+```{r}
+plot(fit) # parameter diagnostics
+```
+
+```{r}
+pp_check(fit) # posterior predictive checking
+```
+
+```{r}
+ce <- conditional_effects(fit,
+                    effects = "kick_distance:new_era",
+                    int_conditions = list(new_era = c(0, 1)),
+                    conditions = data.frame(total_attempts = 1),
+                    ndraws = 200)
+p <- plot(ce, plot = FALSE)[[1]]
+p + labs(title = "Field Goal Make Probability by Distance",
+         subtitle = "Comparing pre-2020 and 2020–2025 seasons",
+         x = "Kick Distance (yards)",
+         y = "Probability of Making Field Goal") + 
+  theme_minimal()
+```
+
+```{r}
+test_filter <- kick_df2 |> 
+  filter(kick_distance == 30 | kick_distance == 40 | kick_distance == 50 | kick_distance == 60) |> 
+  group_by(kick_distance, new_era) |> 
+  summarise(mean(made))
+
+newdat2 <- newdat |> 
+  select(kick_distance, new_era, mean)
+
+newdat2
+
+combined <- ungroup(test_filter) |>
+  left_join(
+    ungroup(newdat2),
+    by = c("kick_distance", "new_era")
+  ) |> 
+  rename(
+    Observed = `mean(made)`,
+    Predicted = mean
+  ) |> 
+  mutate(Difference = Observed - Predicted)
+
+combined |> 
+  gt() |>
+  cols_label(kick_distance = "Kick Distance", new_era = "New Era") |>
+  tab_header(title = "Observed vs Predicted Make Probability for Both Eras at Fixed Distances") |>
+  gtsave("predicted.png")
+```
+
+
+
+```{r}
+citation("nflreadr")
+citation("nflfastR")
+```
+
